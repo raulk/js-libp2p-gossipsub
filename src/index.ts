@@ -25,6 +25,7 @@ import {
   type TopicStrToLabel,
   type ToSendGroupCount
 } from './metrics.js'
+import { BitwiseOrMerger, PartialMessageState, type PartsMetadataMerger } from './partial/index.js'
 import {
   PeerScore,
   type PeerScoreParams,
@@ -52,7 +53,10 @@ import {
   rejectReasonFromAcceptance,
   type MsgIdToStrFn,
   type MessageId,
-  type PublishOpts
+  type PublishOpts,
+  type PartialMessage,
+  type PartialMessageExtension,
+  type PartialSubscriptionOpts
 } from './types.js'
 import { buildRawMessage, validateToRawMessage } from './utils/buildRawMessage.js'
 import { createGossipRpc, ensureControl } from './utils/create-gossip-rpc.js'
@@ -225,6 +229,15 @@ export interface GossipsubOpts extends GossipsubOptsSpec, PubSubInit {
    * @default 512
    */
   idontwantMaxMessages?: number
+
+  /** Enable partial message support */
+  partialMessages?: boolean
+
+  /** Partial message extension callback for receiving partial messages */
+  partialMessageExtension?: PartialMessageExtension
+
+  /** Parts metadata merger implementation for combining partial message bitmaps */
+  partsMetadataMerger?: PartsMetadataMerger
 }
 
 export interface GossipsubMessage {
@@ -436,6 +449,29 @@ export class GossipSub extends TypedEventEmitter<GossipsubEvents> implements Pub
    */
   private readonly idontwants = new Map<PeerIdStr, Map<MsgIdStr, number>>()
 
+  // Partial message support
+
+  /** Topics with partial message subscriptions */
+  private readonly partialTopics = new Set<TopicStr>()
+
+  /** Per-topic partial message state */
+  private readonly partialMessageState = new Map<TopicStr, PartialMessageState>()
+
+  /** Peer partial subscription preferences per topic */
+  private readonly peerPartialOpts = new Map<TopicStr, Map<PeerIdStr, PartialSubscriptionOpts>>()
+
+  /** Application callback for partial messages */
+  private readonly partialMessageExtension?: PartialMessageExtension
+
+  /** Parts metadata merger for combining bitmaps */
+  private readonly partsMetadataMerger: PartsMetadataMerger
+
+  /** Whether partial messages are enabled */
+  private readonly partialMessagesEnabled: boolean
+
+  /** Tracks peers that have been sent the extension handshake */
+  private readonly sentExtensions = new Set<PeerIdStr>()
+
   private readonly components: GossipSubComponents
 
   private directPeerInitial: ReturnType<typeof setTimeout> | null = null
@@ -589,6 +625,11 @@ export class GossipSub extends TypedEventEmitter<GossipsubEvents> implements Pub
     this.runOnLimitedConnection = options.runOnLimitedConnection
 
     this.allowedTopics = (opts.allowedTopics != null) ? new Set(opts.allowedTopics) : null
+
+    // Partial message support
+    this.partialMessagesEnabled = options.partialMessages ?? false
+    this.partialMessageExtension = options.partialMessageExtension
+    this.partsMetadataMerger = options.partsMetadataMerger ?? new BitwiseOrMerger()
   }
 
   readonly [Symbol.toStringTag] = '@chainsafe/libp2p-gossipsub'
@@ -782,6 +823,14 @@ export class GossipSub extends TypedEventEmitter<GossipsubEvents> implements Pub
     this.idontwantCounts.clear()
     this.idontwants.clear()
 
+    // Partial message cleanup
+    for (const state of this.partialMessageState.values()) {
+      state.clear()
+    }
+    this.partialMessageState.clear()
+    this.partialTopics.clear()
+    this.peerPartialOpts.clear()
+
     this.log('stopped')
   }
 
@@ -944,6 +993,7 @@ export class GossipSub extends TypedEventEmitter<GossipsubEvents> implements Pub
     }
 
     // delete peer
+    console.error(`removePeer: removing peer ${id.slice(0, 16)}...`)
     this.log('delete peer %p', peerId)
     this.peers.delete(id)
 
@@ -970,6 +1020,7 @@ export class GossipSub extends TypedEventEmitter<GossipsubEvents> implements Pub
     // Remove this peer from the mesh
     for (const [topicStr, peers] of this.mesh) {
       if (peers.delete(id)) {
+        console.error(`removePeer: removed ${id.slice(0, 16)}... from mesh for topic=${topicStr}, remaining meshSize=${peers.size}`)
         this.metrics?.onRemoveFromMesh(topicStr, ChurnReason.Dc, 1)
       }
     }
@@ -995,6 +1046,17 @@ export class GossipSub extends TypedEventEmitter<GossipsubEvents> implements Pub
     this.score.removePeer(id)
 
     this.acceptFromWhitelist.delete(id)
+
+    // Remove from extension handshake tracking
+    this.sentExtensions.delete(id)
+
+    // Remove from partial message tracking
+    for (const topicOpts of this.peerPartialOpts.values()) {
+      topicOpts.delete(id)
+    }
+    for (const state of this.partialMessageState.values()) {
+      state.removePeer(peerId)
+    }
   }
 
   // API METHODS
@@ -1148,6 +1210,14 @@ export class GossipSub extends TypedEventEmitter<GossipsubEvents> implements Pub
 
           this.handleReceivedSubscription(from, topic, subscribe)
 
+          // Track partial subscription preferences
+          if (this.partialMessagesEnabled && (subOpt.requestsPartial != null || subOpt.supportsSendingPartial != null)) {
+            this.updatePeerPartialOpts(from.toString(), topic, subscribe, {
+              requestsPartial: subOpt.requestsPartial ?? false,
+              supportsSendingPartial: subOpt.supportsSendingPartial ?? false
+            })
+          }
+
           subscriptions.push({ topic, subscribe })
         }
       })
@@ -1182,6 +1252,53 @@ export class GossipSub extends TypedEventEmitter<GossipsubEvents> implements Pub
     if (rpc.control != null) {
       await this.handleControlMessage(from.toString(), rpc.control)
     }
+
+    // Handle partial messages
+    if (rpc.partial != null) {
+      this.handlePartialRpc(from, rpc.partial)
+    }
+  }
+
+  /**
+   * Handles a partial message RPC from a peer.
+   */
+  private handlePartialRpc (from: PeerId, partial: RPC.PartialMessagesExtension): void {
+    if (!this.partialMessagesEnabled) {
+      return
+    }
+
+    if (partial.topicID == null || partial.groupID == null) {
+      return
+    }
+
+    const topic = new TextDecoder().decode(partial.topicID)
+
+    // Only handle for topics we've subscribed with partial support
+    if (!this.partialTopics.has(topic)) {
+      return
+    }
+
+    // Update state
+    const state = this.partialMessageState.get(topic)
+    if (state != null) {
+      state.updateFromRpc(
+        from,
+        partial.groupID,
+        partial.partsMetadata ?? null,
+        partial.partialMessage ?? null
+      )
+    }
+
+    // Notify application
+    if (this.partialMessageExtension != null) {
+      this.partialMessageExtension.onIncomingRpc(
+        from,
+        partial.topicID,
+        partial.groupID,
+        partial.partsMetadata,
+        partial.partialMessage
+      )
+    }
   }
 
   /**
@@ -1205,6 +1322,28 @@ export class GossipSub extends TypedEventEmitter<GossipsubEvents> implements Pub
     }
 
     // TODO: rust-libp2p has A LOT more logic here
+  }
+
+  /**
+   * Updates peer partial subscription preferences.
+   */
+  private updatePeerPartialOpts (
+    peerId: PeerIdStr,
+    topic: TopicStr,
+    subscribe: boolean,
+    opts: PartialSubscriptionOpts
+  ): void {
+    if (subscribe) {
+      let topicOpts = this.peerPartialOpts.get(topic)
+      if (topicOpts == null) {
+        topicOpts = new Map()
+        this.peerPartialOpts.set(topic, topicOpts)
+      }
+      topicOpts.set(peerId, opts)
+    } else {
+      // Remove on unsubscribe
+      this.peerPartialOpts.get(topic)?.delete(peerId)
+    }
   }
 
   /**
@@ -1401,6 +1540,8 @@ export class GossipSub extends TypedEventEmitter<GossipsubEvents> implements Pub
     if (controlMsg === undefined) {
       return
     }
+
+    console.error(`handleControlMessage: from=${id.slice(0, 16)}... ihave=${controlMsg.ihave?.length ?? 0} iwant=${controlMsg.iwant?.length ?? 0} graft=${controlMsg.graft?.length ?? 0} prune=${controlMsg.prune?.length ?? 0}`)
 
     const iwant = (controlMsg.ihave?.length > 0) ? this.handleIHave(id, controlMsg.ihave) : []
     const ihave = (controlMsg.iwant?.length > 0) ? this.handleIWant(id, controlMsg.iwant) : []
@@ -1600,16 +1741,21 @@ export class GossipSub extends TypedEventEmitter<GossipsubEvents> implements Pub
     const now = Date.now()
     let doPX = this.opts.doPX
 
+    console.error(`handleGraft: from=${id.slice(0, 16)}... graftCount=${graft.length} score=${score}`)
+
     graft.forEach(({ topicID }) => {
       if (topicID == null) {
+        console.error(`handleGraft: topicID is null, skipping`)
         return
       }
 
+      console.error(`handleGraft: processing topic=${topicID}`)
       const peersInMesh = this.mesh.get(topicID)
       if (peersInMesh == null) {
         // don't do PX when there is an unknown topic to avoid leaking our peers
         doPX = false
         // spam hardening: ignore GRAFTs for unknown topics
+        console.error(`handleGraft: no mesh for topic=${topicID}, available topics: ${Array.from(this.mesh.keys()).join(', ')}`)
         return
       }
 
@@ -1669,6 +1815,7 @@ export class GossipSub extends TypedEventEmitter<GossipsubEvents> implements Pub
         // valid graft
       } else {
         this.log('GRAFT: Add mesh link from %s in %s', id, topicID)
+        console.error(`handleGraft: SUCCESS - adding peer ${id.slice(0, 16)}... to mesh for topic=${topicID}, meshSize=${peersInMesh.size + 1}`)
         this.score.graft(id, topicID)
         peersInMesh.add(id)
 
@@ -1692,6 +1839,8 @@ export class GossipSub extends TypedEventEmitter<GossipsubEvents> implements Pub
   private async handlePrune (id: PeerIdStr, prune: RPC.ControlPrune[]): Promise<void> {
     const score = this.score.score(id)
 
+    console.error(`handlePrune: from=${id.slice(0, 16)}... pruneCount=${prune.length}`)
+
     for (const { topicID, backoff, peers } of prune) {
       if (topicID == null) {
         continue
@@ -1703,6 +1852,7 @@ export class GossipSub extends TypedEventEmitter<GossipsubEvents> implements Pub
       }
 
       this.log('PRUNE: Remove mesh link to %s in %s', id, topicID)
+      console.error(`handlePrune: removing peer ${id.slice(0, 16)}... from mesh for topic=${topicID}, meshSize before=${peersInMesh.size}`)
       this.score.prune(id, topicID)
       if (peersInMesh.has(id)) {
         peersInMesh.delete(id)
@@ -1926,6 +2076,141 @@ export class GossipSub extends TypedEventEmitter<GossipsubEvents> implements Pub
   }
 
   /**
+   * Subscribe to a topic with partial message support.
+   *
+   * @param topic - The topic to subscribe to
+   * @param opts - Partial subscription options (default: requests and supports partial)
+   */
+  subscribePartial (topic: TopicStr, opts?: Partial<PartialSubscriptionOpts>): void {
+    if (this.status.code !== GossipStatusCode.started) {
+      throw new Error('Pubsub has not started')
+    }
+
+    if (!this.partialMessagesEnabled) {
+      throw new Error('Partial messages are not enabled')
+    }
+
+    // Mark topic as partial
+    this.partialTopics.add(topic)
+
+    // Create state tracker for this topic
+    if (!this.partialMessageState.has(topic)) {
+      const state = new PartialMessageState(this.partsMetadataMerger)
+      state.start()
+      this.partialMessageState.set(topic, state)
+    }
+
+    // Subscribe normally, but the subscription RPC will include partial flags
+    if (!this.subscriptions.has(topic)) {
+      this.subscriptions.add(topic)
+
+      const partialOpts: PartialSubscriptionOpts = {
+        requestsPartial: opts?.requestsPartial ?? true,
+        supportsSendingPartial: opts?.supportsSendingPartial ?? true
+      }
+
+      for (const peerId of this.peers.keys()) {
+        this.sendPartialSubscriptions(peerId, [topic], true, partialOpts)
+      }
+    }
+
+    this.join(topic)
+  }
+
+  /**
+   * Unsubscribe from a partial topic and clean up state.
+   */
+  unsubscribePartial (topic: TopicStr): void {
+    // Clean up partial state
+    const state = this.partialMessageState.get(topic)
+    if (state != null) {
+      state.clear()
+      this.partialMessageState.delete(topic)
+    }
+    this.partialTopics.delete(topic)
+    this.peerPartialOpts.delete(topic)
+
+    // Normal unsubscribe
+    this.unsubscribe(topic)
+  }
+
+  /**
+   * Publish a partial message to the topic's mesh.
+   *
+   * @param partialMsg - The partial message to publish
+   * @param topic - The topic to publish to
+   */
+  async publishPartial (partialMsg: PartialMessage, topic: TopicStr): Promise<void> {
+    if (this.status.code !== GossipStatusCode.started) {
+      throw new Error('Pubsub has not started')
+    }
+
+    if (!this.partialMessagesEnabled) {
+      throw new Error('Partial messages are not enabled')
+    }
+
+    if (!this.partialTopics.has(topic)) {
+      throw new Error(`Topic ${topic} is not subscribed with partial support`)
+    }
+
+    const meshPeers = this.mesh.get(topic) ?? new Set()
+    const state = this.partialMessageState.get(topic)
+    const topicBytes = new TextEncoder().encode(topic)
+    const groupId = partialMsg.groupId()
+
+    for (const peerId of meshPeers) {
+      // Send partial messages to all mesh peers (consistent with Go implementation)
+      // The requestsPartial flag is informational for peer capabilities, not a requirement
+
+      // Get what this peer already has
+      const peer = this.peers.get(peerId)
+      const peerMeta = peer != null && state != null ? state.getPeerMetadata(peer, groupId) : null
+      const action = partialMsg.partialMessageBytes(peerMeta ?? null)
+
+      if (action.bytesToSend != null) {
+        const rpc: RPC = {
+          subscriptions: [],
+          messages: [],
+          partial: {
+            topicID: topicBytes,
+            groupID: groupId,
+            partialMessage: action.bytesToSend,
+            partsMetadata: action.updatedPartsMetadata
+          }
+        }
+        this.sendRpc(peerId, rpc)
+      }
+    }
+  }
+
+  /**
+   * Send subscriptions with partial message flags.
+   */
+  private sendPartialSubscriptions (
+    toPeer: PeerIdStr,
+    topics: string[],
+    subscribe: boolean,
+    opts: PartialSubscriptionOpts
+  ): void {
+    this.sendRpc(toPeer, {
+      subscriptions: topics.map((topic) => ({
+        topic,
+        subscribe,
+        requestsPartial: opts.requestsPartial,
+        supportsSendingPartial: opts.supportsSendingPartial
+      })),
+      messages: []
+    })
+  }
+
+  /**
+   * Gets the partial message state for a topic.
+   */
+  getPartialMessageState (topic: TopicStr): PartialMessageState | undefined {
+    return this.partialMessageState.get(topic)
+  }
+
+  /**
    * Unsubscribe to a topic
    */
   unsubscribe (topic: TopicStr): void {
@@ -1956,9 +2241,11 @@ export class GossipSub extends TypedEventEmitter<GossipsubEvents> implements Pub
 
     // if we are already in the mesh, return
     if (this.mesh.has(topic)) {
+      console.error(`join: already in mesh for topic=${topic}`)
       return
     }
 
+    console.error(`join: creating mesh for topic=${topic}`)
     this.log('JOIN %s', topic)
     this.metrics?.onJoin(topic)
 
@@ -2477,6 +2764,15 @@ export class GossipSub extends TypedEventEmitter<GossipsubEvents> implements Pub
       this.gossip.delete(id)
     }
 
+    // Include extension handshake in first RPC to each peer (required for Go interop)
+    if (this.partialMessagesEnabled && !this.sentExtensions.has(id)) {
+      if (rpc.control == null) {
+        rpc.control = { ihave: [], iwant: [], graft: [], prune: [], idontwant: [] }
+      }
+      rpc.control.extensions = { partialMessages: true }
+      this.sentExtensions.add(id)
+    }
+
     const rpcBytes = RPC.encode(rpc)
     try {
       outboundStream.push(rpcBytes)
@@ -2771,6 +3067,7 @@ export class GossipSub extends TypedEventEmitter<GossipsubEvents> implements Pub
     const { D, Dlo, Dhi, Dscore, Dout, fanoutTTL } = this.opts
 
     this.heartbeatTicks++
+    console.error(`heartbeat: tick=${this.heartbeatTicks} meshTopics=${this.mesh.size} peers=${this.peers.size}`)
 
     // cache scores throught the heartbeat
     const scores = new Map<string, number>()
@@ -3255,3 +3552,12 @@ export function gossipsub (
 ): (components: GossipSubComponents) => PubSub<GossipsubEvents> {
   return (components: GossipSubComponents) => new GossipSub(components, init)
 }
+
+// Re-export partial message types
+export {
+  type PartialMessage,
+  type PartialMessageExtension,
+  type PartialSubscriptionOpts,
+  type PartialPublishAction
+} from './types.js'
+export { PartialMessageState, BitwiseOrMerger, type PartsMetadataMerger } from './partial/index.js'

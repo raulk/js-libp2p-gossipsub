@@ -8,7 +8,6 @@
     "!dist/test",
     "!**/*.tsbuildinfo"
   ],
-  "packageManager": "pnpm@10.24.0",
   "type": "module",
   "types": "dist/src/index.d.ts",
   "exports": {
@@ -47,7 +46,7 @@
     "release": "aegir release --no-types",
     "build": "aegir build",
     "generate": "protons ./src/message/rpc.proto",
-    "prepare": "pnpm run build",
+    "prepare": "tsc --project tsconfig.build.json",
     "pretest": "pnpm run build",
     "pretest:e2e": "pnpm run build",
     "benchmark": "pnpm benchmark:files 'test/benchmark/**/*.test.ts'",

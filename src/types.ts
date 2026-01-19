@@ -174,3 +174,77 @@ export function rejectReasonFromAcceptance (
       throw new Error('Unreachable')
   }
 }
+
+// ============================================
+// Partial Messages Types
+// ============================================
+
+/**
+ * Describes what to send to a peer when publishing a partial message.
+ */
+export interface PartialPublishAction {
+  /** Whether the peer needs more parts from us */
+  needMore: boolean
+  /** The partial message bytes to send (null if peer has everything) */
+  bytesToSend: Uint8Array | null
+  /** Updated parts metadata after this exchange */
+  updatedPartsMetadata: Uint8Array
+}
+
+/**
+ * Interface for applications to implement partial message logic.
+ * Enables bandwidth-efficient propagation by sending only missing parts.
+ */
+export interface PartialMessage {
+  /**
+   * Returns the group identifier for this partial message.
+   * Messages with the same groupId belong to the same reconstruction group.
+   */
+  groupId (): Uint8Array
+
+  /**
+   * Returns a bitmap indicating which parts this message contains.
+   */
+  partsMetadata (): Uint8Array
+
+  /**
+   * Produces bytes to send to a peer, given their current parts metadata.
+   *
+   * @param requestedMeta - The peer's current parts metadata (what they have)
+   * @returns Action describing what to send and whether more data is needed
+   */
+  partialMessageBytes (requestedMeta: Uint8Array | null): PartialPublishAction
+}
+
+/**
+ * Extension point for handling incoming partial messages.
+ * Applications register this to process partial RPCs.
+ */
+export interface PartialMessageExtension {
+  /**
+   * Called when a partial message RPC is received.
+   *
+   * @param peerId - The peer that sent the partial message
+   * @param topicID - The topic identifier as bytes
+   * @param groupID - The group identifier
+   * @param partsMetadata - Current parts metadata (bitmap)
+   * @param partialMessage - The partial message payload
+   */
+  onIncomingRpc (
+    peerId: PeerId,
+    topicID: Uint8Array,
+    groupID: Uint8Array,
+    partsMetadata: Uint8Array | undefined,
+    partialMessage: Uint8Array | undefined
+  ): void
+}
+
+/**
+ * Per-topic partial subscription options.
+ */
+export interface PartialSubscriptionOpts {
+  /** Whether this node wants to receive partial messages for this topic */
+  requestsPartial: boolean
+  /** Whether this node can send partial messages for this topic */
+  supportsSendingPartial: boolean
+}

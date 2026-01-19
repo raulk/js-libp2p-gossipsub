@@ -4,10 +4,13 @@ message RPC {
   repeated SubOpts subscriptions = 1;
   repeated Message messages = 2;
   optional ControlMessage control = 3;
+  optional PartialMessagesExtension partial = 10;
 
   message SubOpts {
     optional bool subscribe = 1; // subscribe or unsubcribe
     optional string topic = 2;
+    optional bool requestsPartial = 3;        // peer wants to receive partial messages
+    optional bool supportsSendingPartial = 4; // peer can send partial messages
   }
 
   message Message {
@@ -25,6 +28,7 @@ message RPC {
     repeated ControlGraft graft = 3;
     repeated ControlPrune prune = 4;
     repeated ControlIDontWant idontwant = 5;
+    optional ControlExtensions extensions = 6;
   }
 
   message ControlIHave {
@@ -53,6 +57,17 @@ message RPC {
 
   message ControlIDontWant {
     repeated bytes messageIDs = 1;
+  }
+
+  message ControlExtensions {
+    optional bool partialMessages = 10;
+  }
+
+  message PartialMessagesExtension {
+    optional bytes topicID = 1;
+    optional bytes groupID = 2;
+    optional bytes partialMessage = 3;
+    optional bytes partsMetadata = 4;
   }
 
 }
